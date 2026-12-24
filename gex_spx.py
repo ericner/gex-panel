@@ -32,6 +32,8 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 
 VIX = None
+VOLUMEN = None
+VOLUMEN_CERCA = None
 RANGO_MUROS = 0.03      # buscar call/put wall a ±3 % del precio
 RATE = 0.04            # tipo de interés aproximado (influye muy poco)
 YEAR = 365.0 * 24 * 3600
@@ -71,6 +73,8 @@ def descargar(dias_max, ahora):
     except Exception:
         vix = 0.17
     ops = []
+    vol = {"C": 0.0, "P": 0.0}        # volumen negociado (última sesión)
+    vol_cerca = None                   # volumen del vencimiento más cercano
     for fecha in t.options:
         venc = datetime.strptime(fecha, "%Y-%m-%d").replace(
             hour=16 - NY_OFFSET_HOURS, tzinfo=timezone.utc)  # 16:00 Nueva York
@@ -80,6 +84,14 @@ def descargar(dias_max, ahora):
             break
         T = max((venc - ahora).total_seconds() / YEAR, 1.0 / (365 * 24 * 4))
         cadena = t.option_chain(fecha)
+        v_exp = {"C": 0.0, "P": 0.0}
+        for tipo, df in (("C", cadena.calls), ("P", cadena.puts)):
+            if "volume" in df:
+                v = float(df["volume"].fillna(0).sum())
+                vol[tipo] += v
+                v_exp[tipo] += v
+        if vol_cerca is None and (v_exp["C"] + v_exp["P"]) > 0:
+            vol_cerca = v_exp
         filas = []
         for tipo, df in (("C", cadena.calls), ("P", cadena.puts)):
             for K, oi, iv in zip(df["strike"], df["openInterest"], df["impliedVolatility"]):
@@ -91,8 +103,9 @@ def descargar(dias_max, ahora):
                     filas.append((tipo, K, iv if iv == iv else 0.0, oi))
         for tipo, K, iv, oi in suavizar_iv(filas, spot, vix):
             ops.append((tipo, K, T, iv, oi))
-    global VIX
+    global VIX, VOLUMEN, VOLUMEN_CERCA
     VIX = vix
+    VOLUMEN, VOLUMEN_CERCA = vol, vol_cerca
     return spot, ops
 
 
@@ -171,7 +184,15 @@ def calcular(spot, ops):
         pin_g[K] = pin_g.get(K, 0) + gamma_bs(spot, K, T, iv) * oi
     pin = max(pin_g, key=pin_g.get) if pin_g else None
 
+    # Put/Call Ratio: por interés abierto (posicionamiento) y por volumen (actividad)
+    oi_c = sum(o[4] for o in ops if o[0] == "C")
+    oi_p = sum(o[4] for o in ops if o[0] == "P")
+    pcr_oi = oi_p / oi_c if oi_c else None
+    pcr_vol = (VOLUMEN["P"] / VOLUMEN["C"]) if VOLUMEN and VOLUMEN["C"] else None
+    pcr_0dte = (VOLUMEN_CERCA["P"] / VOLUMEN_CERCA["C"]) if VOLUMEN_CERCA and VOLUMEN_CERCA["C"] else None
+
     return dict(spot=spot, call_wall=call_wall, put_wall=put_wall, flip=flip, net=net,
+                pcr_oi=pcr_oi, pcr_vol=pcr_vol, pcr_0dte=pcr_0dte,
                 techos=techos, pisos=pisos, por_strike=por_strike,
                 iv_atm=iv_atm, mov=mov, pin=pin)
 
@@ -205,6 +226,18 @@ def generar_panel(r, ahora, ruta, historial):
     filas.append((spot, "Precio actual", "precio", None))
     filas.sort(key=lambda f: -f[0])
 
+    def fpcr(x):
+        return "—" if x is None else f"{x:.2f}".replace(".", ",")
+
+    def tpcr(x):
+        if x is None:
+            return ""
+        if x < 0.8:
+            return '<span class="reg" style="background:#2bb67322;color:#2bb673">más calls · sesgo alcista</span>'
+        if x > 1.2:
+            return '<span class="reg" style="background:#f0616d22;color:#f0616d">más puts · sesgo bajista</span>'
+        return '<span class="reg" style="background:#8a93a622;color:#aeb6c7">equilibrado</span>'
+
     def n(x, d=2):
         return f"{x:,.{d}f}".replace(",", "X").replace(".", ",").replace("X", ".")
 
@@ -236,6 +269,21 @@ def generar_panel(r, ahora, ruta, historial):
         f"Movimiento esperado en la sesión: <b>±{n(r['mov'], 0)} puntos</b> "
         f"({n(spot - r['mov'], 0)} – {n(spot + r['mov'], 0)}).",
     ]
+    if r["pcr_0dte"] is not None:
+        sesgo = "más calls que puts (sesgo alcista)" if r["pcr_0dte"] < 1 else "más puts que calls (sesgo bajista o de protección)"
+        lectura.append(f"Put/Call del vencimiento más cercano: <b>{fpcr(r['pcr_0dte'])}</b> → {sesgo}. "
+                       "Es posicionamiento, no una señal de entrada.")
+    combo = None
+    if r["pcr_0dte"] is not None:
+        alcista = r["pcr_0dte"] < 1
+        if alcista and not positivo:
+            combo = ("🟢", "Más calls + GEX negativo", "más probable que <b>suba con fuerza</b> hacia el siguiente techo.")
+        elif alcista and positivo:
+            combo = ("🟢", "Más calls + GEX positivo", "sesgo alcista, pero con <b>subidas frenadas</b> por los muros (rango).")
+        elif not alcista and not positivo:
+            combo = ("🔴", "Más puts + GEX negativo", "más probable que <b>baje con fuerza</b> hacia el siguiente piso.")
+        else:
+            combo = ("🟠", "Más puts + GEX positivo", "sesgo bajista o de protección, pero <b>en rango</b>.")
     if r["pin"]:
         lectura.append(f"Strike con más gamma en el vencimiento más cercano (posible pin): <b>{n(r['pin'], 0)}</b>.")
 
@@ -279,14 +327,17 @@ code{{background:#0f1420;padding:6px 10px;border-radius:6px;font-size:16px;user-
 <div class="card"><div class="t">Put wall · piso</div><div class="v" style="color:#2bb673">{n(r['put_wall'], 0)}</div></div>
 <div class="card"><div class="t">Gamma flip</div><div class="v" style="color:#b07cf2">{n(r['flip'] or 0)}</div></div>
 <div class="card"><div class="t">Net GEX</div><div class="v">{r['net']/1e9:+.1f} B</div><span class="reg">{'Positivo · rango' if positivo else 'Negativo · tendencia'}</span></div>
+<div class="card"><div class="t">PCR volumen (venc. cercano)</div><div class="v">{fpcr(r['pcr_0dte'])}</div>{tpcr(r['pcr_0dte'])}</div>
+<div class="card"><div class="t">PCR interés abierto</div><div class="v">{fpcr(r['pcr_oi'])}</div>{tpcr(r['pcr_oi'])}</div>
 <div class="card"><div class="t">Volatilidad (VIX)</div><div class="v">{iv*100:.1f} %</div><small>±{n(r['mov'],0)} pts en la sesión</small></div>
 </div>
+{f'<div class="box" style="border:1px solid #2f3b57"><h2>Sesgo del día (PCR + GEX)</h2><div style="font-size:17px">{combo[0]} <b>{combo[1]}</b>: {combo[2]}</div><small>Es contexto, no una señal de entrada. Compruébalo con el precio.</small></div>' if combo else ''}
 <div class="box"><h2>Lectura rápida</h2><ol>{''.join(f'<li>{l}</li>' for l in lectura)}</ol></div>
 <div class="box"><h2>Escalera de niveles</h2><table>
 <tr><th>Nivel</th><th>Qué es</th><th>Fuerza</th><th>Distancia</th><th>Prob. de toque*</th></tr>{html_filas}</table></div>
 <div class="box"><h2>Para TradingView (campo «Niveles»)</h2><code>{linea}</code> <small>&nbsp;mantén pulsado para copiar</small></div>
 <div class="box hist"><h2>Historial (últimos días)</h2><table>
-<tr><th>Fecha</th><th>Hora</th><th>Precio</th><th>Call wall</th><th>Put wall</th><th>Flip</th><th>Net GEX (B)</th><th>Lado</th></tr>{html_hist}</table></div>
+<tr><th>Fecha</th><th>Hora</th><th>Precio</th><th>Call wall</th><th>Put wall</th><th>Flip</th><th>Net GEX (B)</th><th>Lado</th><th>PCR venc.</th><th>PCR OI</th></tr>{html_hist}</table></div>
 <div class="nota">* Probabilidad aproximada de que el precio toque el nivel en la próxima sesión, calculada con la volatilidad implícita. 📌 = posible pin del cierre.
 Son estimaciones: los muros son zonas probables, no paredes. Fuerza = tamaño relativo del nivel frente al más fuerte de su lado (100).</div>
 </div></body></html>"""
@@ -311,7 +362,7 @@ def main():
 
     # Historial: una fila por día (la última actualización del día)
     hist = os.path.join(base, "historial.csv")
-    cab = ["fecha", "hora", "precio", "call_wall", "put_wall", "gamma_flip", "net_gex_B", "lado_flip"]
+    cab = ["fecha", "hora", "precio", "call_wall", "put_wall", "gamma_flip", "net_gex_B", "lado_flip", "pcr_0dte", "pcr_oi"]
     filas = []
     if os.path.exists(hist):
         with open(hist, newline="") as f:
@@ -320,7 +371,8 @@ def main():
     hoy = local.strftime("%Y-%m-%d")
     filas = [f for f in filas if f and f[0] != hoy]
     filas.append([hoy, local.strftime("%H:%M"), f"{spot:.2f}", f"{r['call_wall']:.2f}", f"{r['put_wall']:.2f}",
-                  f"{flip:.2f}", f"{r['net']/1e9:.2f}", "encima" if r["flip"] and spot > r["flip"] else "debajo"])
+                  f"{flip:.2f}", f"{r['net']/1e9:.2f}", "encima" if r["flip"] and spot > r["flip"] else "debajo",
+                  f"{r['pcr_0dte']:.2f}" if r["pcr_0dte"] is not None else "", f"{r['pcr_oi']:.2f}" if r["pcr_oi"] is not None else ""])
     with open(hist, "w", newline="") as f:
         w = csv.writer(f, delimiter=";")
         w.writerow(cab)
