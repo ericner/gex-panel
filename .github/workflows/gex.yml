@@ -1,0 +1,32 @@
+name: Actualizar panel GEX
+
+on:
+  schedule:
+    - cron: "*/15 13-21 * * 1-5"
+    - cron: "30 22 * * 0-4"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+concurrency:
+  group: gex
+  cancel-in-progress: false
+
+jobs:
+  actualizar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install --quiet yfinance
+      - run: python gex_spx.py
+      - name: Guardar el panel
+        run: |
+          git config user.name "gex-bot"
+          git config user.email "gex-bot@users.noreply.github.com"
+          git add docs
+          git commit -m "Panel GEX $(date -u +'%Y-%m-%d %H:%M')" || echo "Sin cambios"
+          git push
