@@ -1,0 +1,334 @@
+#!/usr/bin/env python3
+"""
+GEX del SPX: Call Wall, Put Wall y Gamma Flip
+---------------------------------------------
+Uso (ejecutar cada día antes de las 15:30 hora de Madrid):
+    python gex_spx.py
+    python gex_spx.py --dias 45      # vencimientos incluidos (por defecto 45 días)
+
+Datos: cadena de opciones gratuita de Yahoo Finance (^SPX). El interés abierto
+(OI) se actualiza una vez al día, así que los niveles son del día.
+
+Convención habitual: los market makers venden calls (gamma +) y compran puts
+(gamma -). Es una ESTIMACIÓN; otras plataformas pueden dar niveles algo
+distintos.
+
+Solo usa la librería estándar de Python (no hace falta instalar nada).
+"""
+import argparse
+import warnings
+from zoneinfo import ZoneInfo
+MADRID = ZoneInfo('Europe/Madrid')
+warnings.filterwarnings("ignore")
+import csv
+import os
+import platform
+import subprocess
+import json
+import math
+import re
+import sys
+import urllib.request
+from datetime import datetime, timedelta, timezone
+
+VIX = None
+RANGO_MUROS = 0.03      # buscar call/put wall a ±3 % del precio
+RATE = 0.04            # tipo de interés aproximado (influye muy poco)
+YEAR = 365.0 * 24 * 3600
+SYM = re.compile(r"^([A-Z]+)(\d{6})([CP])(\d{8})$")
+NY_OFFSET_HOURS = -5   # ET en invierno; en verano el error de 1 h es irrelevante
+
+
+def suavizar_iv(filas, spot, vix):
+    """Fuera de horario Yahoo da IV rotas (casi 0). Las sustituimos por una
+    curva de volatilidad ajustada con las IV buenas del mismo vencimiento
+    o, si no hay suficientes, por una aproximación a partir del VIX."""
+    import numpy as np
+    buenas = [(K, iv) for _, K, iv, _ in filas if 0.03 < iv < 3 and abs(K / spot - 1) < 0.15]
+    coef = None
+    if len(buenas) >= 8:
+        m = np.array([K / spot - 1 for K, _ in buenas])
+        v = np.array([iv for _, iv in buenas])
+        coef = np.polyfit(m, v, 2)
+    out = []
+    for tipo, K, iv, oi in filas:
+        if not (0.03 < iv < 3):
+            mny = K / spot - 1
+            iv = float(np.polyval(coef, mny)) if coef is not None else vix * (1 - 2.0 * mny)
+            iv = min(max(iv, 0.05), 1.5)
+        out.append((tipo, K, iv, oi))
+    return out
+
+
+def descargar(dias_max, ahora):
+    """Descarga la cadena de opciones del SPX desde Yahoo Finance."""
+    import yfinance as yf
+    t = yf.Ticker("^SPX")
+    hist = t.history(period="5d")
+    spot = float(hist["Close"].iloc[-1])
+    try:
+        vix = float(yf.Ticker("^VIX").history(period="5d")["Close"].iloc[-1]) / 100
+    except Exception:
+        vix = 0.17
+    ops = []
+    for fecha in t.options:
+        venc = datetime.strptime(fecha, "%Y-%m-%d").replace(
+            hour=16 - NY_OFFSET_HOURS, tzinfo=timezone.utc)  # 16:00 Nueva York
+        if venc < ahora:
+            continue
+        if venc > ahora + timedelta(days=dias_max):
+            break
+        T = max((venc - ahora).total_seconds() / YEAR, 1.0 / (365 * 24 * 4))
+        cadena = t.option_chain(fecha)
+        filas = []
+        for tipo, df in (("C", cadena.calls), ("P", cadena.puts)):
+            for K, oi, iv in zip(df["strike"], df["openInterest"], df["impliedVolatility"]):
+                try:
+                    K, oi, iv = float(K), float(oi), float(iv)
+                except (TypeError, ValueError):
+                    continue
+                if oi == oi and oi > 0 and abs(K / spot - 1) < 0.25:
+                    filas.append((tipo, K, iv if iv == iv else 0.0, oi))
+        for tipo, K, iv, oi in suavizar_iv(filas, spot, vix):
+            ops.append((tipo, K, T, iv, oi))
+    global VIX
+    VIX = vix
+    return spot, ops
+
+
+def gamma_bs(S, K, T, iv):
+    if S <= 0 or K <= 0 or T <= 0 or iv <= 0:
+        return 0.0
+    v = iv * math.sqrt(T)
+    d1 = (math.log(S / K) + (RATE + 0.5 * iv * iv) * T) / v
+    return math.exp(-0.5 * d1 * d1) / (math.sqrt(2 * math.pi) * S * v)
+
+
+def gex_total(S, ops):
+    """GEX en dólares por cada 1 % de movimiento."""
+    tot = 0.0
+    for tipo, K, T, iv, oi in ops:
+        g = gamma_bs(S, K, T, iv) * oi * 100 * S * S * 0.01
+        tot += g if tipo == "C" else -g
+    return tot
+
+
+def calcular(spot, ops):
+    por_strike = {}
+    for tipo, K, T, iv, oi in ops:
+        g = gamma_bs(spot, K, T, iv) * oi * 100 * spot * spot * 0.01
+        c, p = por_strike.get(K, (0.0, 0.0))
+        por_strike[K] = (c + g, p) if tipo == "C" else (c, p + g)
+
+    # Los muros se buscan cerca del precio (±RANGO_MUROS), para que un strike
+    # redondo muy lejano (p. ej. 7.000) con mucho interés abierto no tape
+    # los niveles que de verdad importan en el día.
+    cerca = {k: v for k, v in por_strike.items() if abs(k - spot) <= spot * RANGO_MUROS} or por_strike
+    call_wall = max((k for k in cerca if k >= spot), key=lambda k: cerca[k][0], default=None) \
+        or max(cerca, key=lambda k: cerca[k][0])
+    put_wall = max((k for k in cerca if k <= spot), key=lambda k: cerca[k][1], default=None) \
+        or max(cerca, key=lambda k: cerca[k][1])
+    net = gex_total(spot, ops)
+
+    # Gamma flip: precio donde el GEX total cambia de signo (±6 % del spot)
+    flip = None
+    pasos = 241
+    lo, hi = spot * 0.94, spot * 1.06
+    prev_s, prev_g = None, None
+    cruces = []
+    for i in range(pasos):
+        s = lo + (hi - lo) * i / (pasos - 1)
+        g = gex_total(s, ops)
+        if prev_g is not None and (prev_g < 0) != (g < 0):
+            # interpolación lineal entre los dos puntos
+            cruces.append(prev_s + (s - prev_s) * (-prev_g) / (g - prev_g))
+        prev_s, prev_g = s, g
+    if cruces:
+        flip = min(cruces, key=lambda x: abs(x - spot))
+
+    arriba = {k: v for k, v in cerca.items() if k > spot}
+    abajo = {k: v for k, v in cerca.items() if k < spot}
+    techos = [k for k, _ in sorted(arriba.items(), key=lambda kv: kv[1][0], reverse=True)[:5]]
+    pisos = [k for k, _ in sorted(abajo.items(), key=lambda kv: kv[1][1], reverse=True)[:5]]
+
+    # Volatilidad implícita ATM (vencimiento más cercano) y movimiento esperado del día
+    # Se usa el VIX (volatilidad a 30 días del S&P 500). La IV del vencimiento
+    # del mismo día no sirve: a pocas horas de vencer, Yahoo la da muy baja.
+    t_min = min(T for _, _, T, _, _ in ops)
+    cercanos = [o for o in ops if o[2] == t_min]
+    if VIX and 0.05 < VIX < 1.5:
+        iv_atm = VIX
+    else:
+        t30 = min({o[2] for o in ops}, key=lambda t: abs(t - 30 / 365))
+        exp30 = [o for o in ops if o[2] == t30]
+        atm = min(exp30, key=lambda o: abs(o[1] - spot))
+        iv_atm = atm[3]
+    mov = spot * iv_atm * math.sqrt(1 / 252)
+
+    # Pin del cierre: strike del vencimiento más cercano con más gamma total
+    pin_g = {}
+    for tipo, K, T, iv, oi in cercanos:
+        pin_g[K] = pin_g.get(K, 0) + gamma_bs(spot, K, T, iv) * oi
+    pin = max(pin_g, key=pin_g.get) if pin_g else None
+
+    return dict(spot=spot, call_wall=call_wall, put_wall=put_wall, flip=flip, net=net,
+                techos=techos, pisos=pisos, por_strike=por_strike,
+                iv_atm=iv_atm, mov=mov, pin=pin)
+
+
+def prob_toque(spot, K, iv, dias=1):
+    """Probabilidad aproximada de que el precio toque K en la próxima sesión."""
+    if iv <= 0 or K <= 0:
+        return 0.0
+    z = abs(math.log(K / spot)) / (iv * math.sqrt(dias / 252))
+    return min(1.0, 2 * 0.5 * math.erfc(z / math.sqrt(2)))
+
+
+def generar_panel(r, ahora, ruta, historial):
+    """Crea una página HTML con el panel del día y la abre en el navegador."""
+    spot, ps, iv = r["spot"], r["por_strike"], r["iv_atm"]
+    positivo = r["net"] > 0
+    maxc = max([ps[k][0] for k in r["techos"]] or [1]) or 1
+    maxp = max([ps[k][1] for k in r["pisos"]] or [1]) or 1
+
+    filas = []
+    for k in r["techos"]:
+        nombre = "Techo principal · Call wall" if k == r["call_wall"] else "Techo"
+        filas.append((k, nombre, "techo", 100 * ps[k][0] / maxc))
+    for k in r["pisos"]:
+        nombre = "Piso principal · Put wall" if k == r["put_wall"] else "Piso"
+        filas.append((k, nombre, "piso", 100 * ps[k][1] / maxp))
+    if r["flip"]:
+        filas.append((r["flip"], "Gamma flip · cambio de comportamiento", "flip", None))
+    if r["pin"] and r["pin"] not in r["techos"] + r["pisos"]:
+        filas.append((r["pin"], "Pin del cierre", "pin", None))
+    filas.append((spot, "Precio actual", "precio", None))
+    filas.sort(key=lambda f: -f[0])
+
+    def n(x, d=2):
+        return f"{x:,.{d}f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+    html_filas = ""
+    for k, nombre, tipo, fuerza in filas:
+        if tipo == "precio":
+            html_filas += f'<tr class="precio"><td>{n(k)}</td><td colspan="4">▶ {nombre}</td></tr>'
+            continue
+        pin = " 📌" if r["pin"] == k and tipo != "pin" else ""
+        barra = f'<div class="barra"><span style="width:{fuerza:.0f}%"></span></div><small>{fuerza:.0f}</small>' if fuerza is not None else "—"
+        dist = k - spot
+        pt = prob_toque(spot, k, iv) * 100
+        html_filas += (f'<tr class="{tipo}"><td>{n(k)}</td><td>{nombre}{pin}</td><td>{barra}</td>'
+                       f'<td>{"+" if dist > 0 else ""}{n(dist)}</td><td>{pt:.0f} %</td></tr>')
+
+    lado = "por encima" if r["flip"] and spot > r["flip"] else "por debajo"
+    if r["put_wall"] <= spot <= r["call_wall"]:
+        l1 = (f"El precio ({n(spot)}) está entre el piso <b>{n(r['put_wall'], 0)}</b> y el techo "
+              f"<b>{n(r['call_wall'], 0)}</b>: {n(r['call_wall'] - r['put_wall'], 0)} puntos de rango.")
+    elif spot > r["call_wall"]:
+        l1 = f"El precio ({n(spot)}) está <b>por encima del techo</b> {n(r['call_wall'], 0)}: ha roto el call wall."
+    else:
+        l1 = f"El precio ({n(spot)}) está <b>por debajo del piso</b> {n(r['put_wall'], 0)}: ha roto el put wall."
+    lectura = [
+        l1,
+        f"Está <b>{lado}</b> del gamma flip ({n(r['flip'] or 0)}), a {n(abs(spot - (r['flip'] or spot)))} puntos.",
+        ("GEX <b>positivo</b>: los movimientos tienden a frenarse y a rebotar (día de rango)." if positivo else
+         "GEX <b>negativo</b>: los movimientos tienden a acelerarse (día de tendencia)."),
+        f"Movimiento esperado en la sesión: <b>±{n(r['mov'], 0)} puntos</b> "
+        f"({n(spot - r['mov'], 0)} – {n(spot + r['mov'], 0)}).",
+    ]
+    if r["pin"]:
+        lectura.append(f"Strike con más gamma en el vencimiento más cercano (posible pin): <b>{n(r['pin'], 0)}</b>.")
+
+    html_hist = ""
+    for h in historial[-10:][::-1]:
+        html_hist += "<tr>" + "".join(f"<td>{c}</td>" for c in h) + "</tr>"
+
+    linea = f"{r['call_wall']:.2f},{r['put_wall']:.2f},{(r['flip'] or 0):.2f}"
+    color = "#2bb673" if positivo else "#f08c2e"
+    pagina = f"""<!DOCTYPE html><html lang="es"><head><meta charset="utf-8">
+<title>Panel GEX SPX</title><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="refresh" content="300"><meta name="theme-color" content="#0f1420"><link rel="manifest" href="manifest.json"><style>
+body{{margin:0;background:#0f1420;color:#e6e9ef;font:15px/1.45 -apple-system,Segoe UI,Helvetica,Arial,sans-serif}}
+.wrap{{max-width:980px;margin:0 auto;padding:24px}}
+h1{{font-size:22px;margin:0}} .sub{{color:#8a93a6;font-size:13px}}
+.cards{{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:18px 0}}
+.card{{background:#182033;border-radius:12px;padding:14px}}
+.card .t{{color:#8a93a6;font-size:12px;text-transform:uppercase;letter-spacing:.05em}}
+.card .v{{font-size:22px;font-weight:600;margin-top:4px;font-variant-numeric:tabular-nums}}
+.reg{{display:inline-block;padding:3px 10px;border-radius:20px;background:{color}22;color:{color};font-weight:600;font-size:13px}}
+.box{{background:#182033;border-radius:12px;padding:16px 18px;margin:14px 0}}
+.box h2{{font-size:15px;margin:0 0 10px;color:#aeb6c7}}
+ol{{margin:0;padding-left:20px}} li{{margin:4px 0}}
+table{{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}}
+td{{padding:8px 6px;border-bottom:1px solid #222b40}} td:first-child{{font-weight:600;width:90px}}
+tr.techo td:first-child{{color:#f0616d}} tr.piso td:first-child{{color:#2bb673}}
+tr.flip td:first-child{{color:#b07cf2}} tr.pin td:first-child{{color:#f2c94c}}
+tr.precio td{{background:#22304d;font-weight:700}}
+.barra{{display:inline-block;width:110px;height:8px;background:#222b40;border-radius:4px;vertical-align:middle;margin-right:6px}}
+.barra span{{display:block;height:100%;border-radius:4px;background:#5b8def}}
+tr.techo .barra span{{background:#f0616d}} tr.piso .barra span{{background:#2bb673}}
+small{{color:#8a93a6}} th{{text-align:left;color:#8a93a6;font-weight:500;font-size:12px;padding:6px}}
+code{{background:#0f1420;padding:6px 10px;border-radius:6px;font-size:16px;user-select:all}}
+.nota{{color:#8a93a6;font-size:12px;margin-top:18px}}
+@media (max-width:640px){{.wrap{{padding:14px}}.cards{{grid-template-columns:repeat(2,1fr)}}.card .v{{font-size:19px}}.barra{{width:44px}}small{{display:none}}td,th{{padding:7px 3px;font-size:12px}}td:first-child{{width:auto}}td:nth-child(4),th:nth-child(4){{display:none}}.hist{{display:none}}code{{font-size:13px}}}}
+</style></head><body><div class="wrap">
+<h1>Panel GEX · SPX</h1>
+<div class="sub">Calculado el {ahora.astimezone(MADRID).strftime('%d/%m/%Y a las %H:%M')} · datos de Yahoo Finance (~15 min de retraso) · se actualiza sola cada 15 min durante la sesión</div>
+<div class="cards">
+<div class="card"><div class="t">Precio SPX</div><div class="v">{n(spot)}</div></div>
+<div class="card"><div class="t">Call wall · techo</div><div class="v" style="color:#f0616d">{n(r['call_wall'], 0)}</div></div>
+<div class="card"><div class="t">Put wall · piso</div><div class="v" style="color:#2bb673">{n(r['put_wall'], 0)}</div></div>
+<div class="card"><div class="t">Gamma flip</div><div class="v" style="color:#b07cf2">{n(r['flip'] or 0)}</div></div>
+<div class="card"><div class="t">Net GEX</div><div class="v">{r['net']/1e9:+.1f} B</div><span class="reg">{'Positivo · rango' if positivo else 'Negativo · tendencia'}</span></div>
+<div class="card"><div class="t">Volatilidad (VIX)</div><div class="v">{iv*100:.1f} %</div><small>±{n(r['mov'],0)} pts en la sesión</small></div>
+</div>
+<div class="box"><h2>Lectura rápida</h2><ol>{''.join(f'<li>{l}</li>' for l in lectura)}</ol></div>
+<div class="box"><h2>Escalera de niveles</h2><table>
+<tr><th>Nivel</th><th>Qué es</th><th>Fuerza</th><th>Distancia</th><th>Prob. de toque*</th></tr>{html_filas}</table></div>
+<div class="box"><h2>Para TradingView (campo «Niveles»)</h2><code>{linea}</code> <small>&nbsp;mantén pulsado para copiar</small></div>
+<div class="box hist"><h2>Historial (últimos días)</h2><table>
+<tr><th>Fecha</th><th>Hora</th><th>Precio</th><th>Call wall</th><th>Put wall</th><th>Flip</th><th>Net GEX (B)</th><th>Lado</th></tr>{html_hist}</table></div>
+<div class="nota">* Probabilidad aproximada de que el precio toque el nivel en la próxima sesión, calculada con la volatilidad implícita. 📌 = posible pin del cierre.
+Son estimaciones: los muros son zonas probables, no paredes. Fuerza = tamaño relativo del nivel frente al más fuerte de su lado (100).</div>
+</div></body></html>"""
+    with open(ruta, "w", encoding="utf-8") as f:
+        f.write(pagina)
+
+
+
+def fmt(x):
+    return "—" if x is None else f"{x:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def main():
+    ahora = datetime.now(timezone.utc)
+    base = os.path.join(os.path.dirname(os.path.abspath(__file__)), "docs")
+    os.makedirs(base, exist_ok=True)
+    spot, ops = descargar(45, ahora)
+    if not ops or spot <= 0:
+        sys.exit("No hay opciones válidas en los datos.")
+    r = calcular(spot, ops)
+    flip = r["flip"] or 0
+
+    # Historial: una fila por día (la última actualización del día)
+    hist = os.path.join(base, "historial.csv")
+    cab = ["fecha", "hora", "precio", "call_wall", "put_wall", "gamma_flip", "net_gex_B", "lado_flip"]
+    filas = []
+    if os.path.exists(hist):
+        with open(hist, newline="") as f:
+            filas = list(csv.reader(f, delimiter=";"))[1:]
+    local = ahora.astimezone(MADRID)
+    hoy = local.strftime("%Y-%m-%d")
+    filas = [f for f in filas if f and f[0] != hoy]
+    filas.append([hoy, local.strftime("%H:%M"), f"{spot:.2f}", f"{r['call_wall']:.2f}", f"{r['put_wall']:.2f}",
+                  f"{flip:.2f}", f"{r['net']/1e9:.2f}", "encima" if r["flip"] and spot > r["flip"] else "debajo"])
+    with open(hist, "w", newline="") as f:
+        w = csv.writer(f, delimiter=";")
+        w.writerow(cab)
+        w.writerows(filas)
+
+    generar_panel(r, ahora, os.path.join(base, "index.html"), filas)
+    print(f"OK {local:%d/%m %H:%M} precio {spot:.2f} CW {r['call_wall']} PW {r['put_wall']} flip {flip:.2f} net {r['net']/1e9:+.2f}B")
+
+
+if __name__ == "__main__":
+    main()
