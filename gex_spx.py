@@ -117,6 +117,31 @@ def gamma_bs(S, K, T, iv):
     return math.exp(-0.5 * d1 * d1) / (math.sqrt(2 * math.pi) * S * v)
 
 
+def griegas(S, K, T, iv):
+    """Delta de la call, gamma y charm (por día) con Black-Scholes."""
+    if S <= 0 or K <= 0 or T <= 0 or iv <= 0:
+        return 0.0, 0.0, 0.0
+    v = iv * math.sqrt(T)
+    d1 = (math.log(S / K) + (RATE + 0.5 * iv * iv) * T) / v
+    d2 = d1 - v
+    pdf = math.exp(-0.5 * d1 * d1) / math.sqrt(2 * math.pi)
+    delta_c = 0.5 * math.erfc(-d1 / math.sqrt(2))
+    gamma = pdf / (S * v)
+    charm = -pdf * (2 * RATE * T - d2 * v) / (2 * T * v) / 365.0
+    return delta_c, gamma, charm
+
+
+def exposiciones(S, ops):
+    """GEX, DEX y charm totales a un precio S (convención: calls +, puts −)."""
+    gex = dex = cex = 0.0
+    for tipo, K, T, iv, oi in ops:
+        dc, g, ch = griegas(S, K, T, iv)
+        gex += (g if tipo == "C" else -g) * oi * 100 * S * S * 0.01
+        dex += (dc if tipo == "C" else dc - 1) * oi * 100 * S
+        cex += (ch if tipo == "C" else -ch) * oi * 100 * S
+    return gex, dex, cex
+
+
 def gex_total(S, ops):
     """GEX en dólares por cada 1 % de movimiento."""
     tot = 0.0
@@ -143,21 +168,28 @@ def calcular(spot, ops):
         or max(cerca, key=lambda k: cerca[k][1])
     net = gex_total(spot, ops)
 
-    # Gamma flip: precio donde el GEX total cambia de signo (±6 % del spot)
-    flip = None
+    # Giros: precio donde GEX (gamma flip), DEX (giro de delta) y charm cambian de signo (±6 % del spot)
     pasos = 241
     lo, hi = spot * 0.94, spot * 1.06
-    prev_s, prev_g = None, None
-    cruces = []
+    prev = None
+    cruces = {"gex": [], "dex": [], "cex": []}
     for i in range(pasos):
-        s = lo + (hi - lo) * i / (pasos - 1)
-        g = gex_total(s, ops)
-        if prev_g is not None and (prev_g < 0) != (g < 0):
-            # interpolación lineal entre los dos puntos
-            cruces.append(prev_s + (s - prev_s) * (-prev_g) / (g - prev_g))
-        prev_s, prev_g = s, g
-    if cruces:
-        flip = min(cruces, key=lambda x: abs(x - spot))
+        x = lo + (hi - lo) * i / (pasos - 1)
+        vals = dict(zip(("gex", "dex", "cex"), exposiciones(x, ops)))
+        if prev is not None:
+            for k in cruces:
+                a, b = prev[1][k], vals[k]
+                if (a < 0) != (b < 0) and b != a:
+                    cruces[k].append(prev[0] + (x - prev[0]) * (-a) / (b - a))
+        prev = (x, vals)
+
+    def cercano(lista):
+        return min(lista, key=lambda v: abs(v - spot)) if lista else None
+
+    flip = cercano(cruces["gex"])
+    dex_flip = cercano(cruces["dex"])
+    charm_flip = cercano(cruces["cex"])
+    net_dex = exposiciones(spot, ops)[1]
 
     arriba = {k: v for k, v in cerca.items() if k > spot}
     abajo = {k: v for k, v in cerca.items() if k < spot}
@@ -193,6 +225,7 @@ def calcular(spot, ops):
 
     return dict(spot=spot, call_wall=call_wall, put_wall=put_wall, flip=flip, net=net,
                 pcr_oi=pcr_oi, pcr_vol=pcr_vol, pcr_0dte=pcr_0dte,
+                dex_flip=dex_flip, charm_flip=charm_flip, net_dex=net_dex,
                 techos=techos, pisos=pisos, por_strike=por_strike,
                 iv_atm=iv_atm, mov=mov, pin=pin)
 
@@ -221,6 +254,10 @@ def generar_panel(r, ahora, ruta, historial):
         filas.append((k, nombre, "piso", 100 * ps[k][1] / maxp))
     if r["flip"]:
         filas.append((r["flip"], "Gamma flip · cambio de comportamiento", "flip", None))
+    if r["dex_flip"]:
+        filas.append((r["dex_flip"], "Giro de delta · DEX flip", "flip", None))
+    if r["charm_flip"]:
+        filas.append((r["charm_flip"], "Giro de charm", "flip", None))
     if r["pin"] and r["pin"] not in r["techos"] + r["pisos"]:
         filas.append((r["pin"], "Pin del cierre", "pin", None))
     filas.append((spot, "Precio actual", "precio", None))
@@ -273,6 +310,15 @@ def generar_panel(r, ahora, ruta, historial):
         sesgo = "más calls que puts (sesgo alcista)" if r["pcr_0dte"] < 1 else "más puts que calls (sesgo bajista o de protección)"
         lectura.append(f"Put/Call del vencimiento más cercano: <b>{fpcr(r['pcr_0dte'])}</b> → {sesgo}. "
                        "Es posicionamiento, no una señal de entrada.")
+    giros = [(nom, v) for nom, v in (("gamma flip", r["flip"]), ("giro de delta", r["dex_flip"]),
+                                      ("giro de charm", r["charm_flip"])) if v]
+    if len(giros) >= 2:
+        vals = [v for _, v in giros]
+        if max(vals) - min(vals) <= 15:
+            lectura.append(f"<b>Zona de giro</b> {n(min(vals), 0)}–{n(max(vals), 0)}: los giros están juntos, "
+                           "zona fuerte donde el precio puede frenar o girar.")
+        else:
+            lectura.append("Giros: " + " · ".join(f"{nom} <b>{n(v, 0)}</b>" for nom, v in giros) + ".")
     combo = None
     if r["pcr_0dte"] is not None:
         alcista = r["pcr_0dte"] < 1
@@ -291,7 +337,8 @@ def generar_panel(r, ahora, ruta, historial):
     for h in historial[-10:][::-1]:
         html_hist += "<tr>" + "".join(f"<td>{c}</td>" for c in h) + "</tr>"
 
-    linea = f"{r['call_wall']:.2f},{r['put_wall']:.2f},{(r['flip'] or 0):.2f}"
+    linea = (f"{r['call_wall']:.2f},{r['put_wall']:.2f},{(r['flip'] or 0):.2f},"
+             f"{(r['dex_flip'] or 0):.2f},{(r['charm_flip'] or 0):.2f}")
     color = "#2bb673" if positivo else "#f08c2e"
     pagina = f"""<!DOCTYPE html><html lang="es"><head><meta charset="utf-8">
 <title>Panel GEX SPX</title><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="refresh" content="300"><meta name="theme-color" content="#0f1420"><link rel="manifest" href="manifest.json"><style>
