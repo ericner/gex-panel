@@ -34,6 +34,8 @@ from datetime import datetime, timedelta, timezone
 VIX = None
 VOLUMEN = None
 VOLUMEN_CERCA = None
+OPS_0 = []            # opciones del vencimiento del día (0DTE)
+FECHA_0 = None
 RANGO_MUROS = 0.03      # buscar call/put wall a ±3 % del precio
 RATE = 0.04            # tipo de interés aproximado (influye muy poco)
 YEAR = 365.0 * 24 * 3600
@@ -68,11 +70,18 @@ def descargar(dias_max, ahora):
     t = yf.Ticker("^SPX")
     hist = t.history(period="5d")
     spot = float(hist["Close"].iloc[-1])
+    try:   # precio más reciente (velas de 1 minuto) durante la sesión
+        h1 = t.history(period="1d", interval="1m")
+        if len(h1):
+            spot = float(h1["Close"].iloc[-1])
+    except Exception:
+        pass
     try:
         vix = float(yf.Ticker("^VIX").history(period="5d")["Close"].iloc[-1]) / 100
     except Exception:
         vix = 0.17
     ops = []
+    ops0, fecha0 = [], None
     vol = {"C": 0.0, "P": 0.0}        # volumen negociado (última sesión)
     vol_cerca = None                   # volumen del vencimiento más cercano
     for fecha in t.options:
@@ -92,6 +101,21 @@ def descargar(dias_max, ahora):
                 v_exp[tipo] += v
         if vol_cerca is None and (v_exp["C"] + v_exp["P"]) > 0:
             vol_cerca = v_exp
+        if fecha0 is None:
+            # Vencimiento del día (0DTE): interés abierto + volumen de hoy,
+            # con la volatilidad del VIX (la IV de Yahoo a horas de vencer no sirve)
+            fecha0 = fecha
+            for tipo, df in (("C", cadena.calls), ("P", cadena.puts)):
+                vols = df["volume"] if "volume" in df else [0] * len(df)
+                for K, oi, vv in zip(df["strike"], df["openInterest"], vols):
+                    try:
+                        K = float(K)
+                        oi = float(oi) if oi == oi else 0.0
+                        vv = float(vv) if vv == vv else 0.0
+                    except (TypeError, ValueError):
+                        continue
+                    if oi + vv > 0 and abs(K / spot - 1) < 0.08:
+                        ops0.append((tipo, K, T, vix if 0.05 < vix < 1.5 else 0.17, oi + vv))
         filas = []
         for tipo, df in (("C", cadena.calls), ("P", cadena.puts)):
             for K, oi, iv in zip(df["strike"], df["openInterest"], df["impliedVolatility"]):
@@ -103,8 +127,9 @@ def descargar(dias_max, ahora):
                     filas.append((tipo, K, iv if iv == iv else 0.0, oi))
         for tipo, K, iv, oi in suavizar_iv(filas, spot, vix):
             ops.append((tipo, K, T, iv, oi))
-    global VIX, VOLUMEN, VOLUMEN_CERCA
+    global VIX, VOLUMEN, VOLUMEN_CERCA, OPS_0, FECHA_0
     VIX = vix
+    OPS_0, FECHA_0 = ops0, fecha0
     VOLUMEN, VOLUMEN_CERCA = vol, vol_cerca
     return spot, ops
 
@@ -238,7 +263,7 @@ def prob_toque(spot, K, iv, dias=1):
     return min(1.0, 2 * 0.5 * math.erfc(z / math.sqrt(2)))
 
 
-def generar_panel(r, ahora, ruta, historial):
+def generar_panel(r, ahora, ruta, historial, r0=None, fecha0=None):
     """Crea una página HTML con el panel del día y la abre en el navegador."""
     spot, ps, iv = r["spot"], r["por_strike"], r["iv_atm"]
     positivo = r["net"] > 0
@@ -337,6 +362,44 @@ def generar_panel(r, ahora, ruta, historial):
     for h in historial[-10:][::-1]:
         html_hist += "<tr>" + "".join(f"<td>{c}</td>" for c in h) + "</tr>"
 
+    html0 = ""
+    if r0:
+        pos0 = r0["net"] > 0
+        c0 = "#2bb673" if pos0 else "#f08c2e"
+        lado0 = "encima" if r0["flip"] and spot > r0["flip"] else "debajo"
+        f0 = []
+        for k in r0["techos"][:3]:
+            f0.append((k, "Call wall" if k == r0["call_wall"] else "Techo", "techo"))
+        for k in r0["pisos"][:3]:
+            f0.append((k, "Put wall" if k == r0["put_wall"] else "Piso", "piso"))
+        for v, nom in ((r0["flip"], "Gamma flip"), (r0["dex_flip"], "Giro de delta"), (r0["charm_flip"], "Giro de charm")):
+            if v and abs(v - spot) < spot * 0.03:
+                f0.append((v, nom, "flip"))
+        f0.append((spot, "Precio actual", "precio"))
+        f0.sort(key=lambda f: -f[0])
+        filas0 = ""
+        for k, nom, tipo in f0:
+            if tipo == "precio":
+                filas0 += f'<tr class="precio"><td>{n(k)}</td><td colspan="2">▶ {nom}</td></tr>'
+            else:
+                d = k - spot
+                filas0 += f'<tr class="{tipo}"><td>{n(k)}</td><td>{nom}</td><td>{"+" if d > 0 else ""}{n(d)}</td></tr>'
+        lin0 = (f"{r0['call_wall']:.2f},{r0['put_wall']:.2f},{(r0['flip'] or 0):.2f},"
+                f"{(r0['dex_flip'] or 0):.2f},{(r0['charm_flip'] or 0):.2f}")
+        fv = datetime.strptime(fecha0, "%Y-%m-%d").strftime("%d/%m") if fecha0 else ""
+        html0 = f"""<div class="box" style="border:1px solid #5b8def55"><h2>Niveles del día (0DTE · vencen el {fv})</h2>
+<div class="sub" style="margin-bottom:10px">Solo las opciones que vencen hoy, con el volumen del día. Se mueven durante la sesión: sirven para operar intradía.</div>
+<div class="cards" style="margin:8px 0">
+<div class="card"><div class="t">Call wall 0DTE</div><div class="v" style="color:#f0616d">{n(r0['call_wall'], 0)}</div></div>
+<div class="card"><div class="t">Put wall 0DTE</div><div class="v" style="color:#2bb673">{n(r0['put_wall'], 0)}</div></div>
+<div class="card"><div class="t">Gamma flip 0DTE</div><div class="v" style="color:#b07cf2">{n(r0['flip'] or 0)}</div><small>precio {lado0} del flip</small></div>
+<div class="card"><div class="t">Giro de delta 0DTE</div><div class="v" style="color:#f08c2e">{n(r0['dex_flip'] or 0)}</div></div>
+<div class="card"><div class="t">Giro de charm 0DTE</div><div class="v" style="color:#f08c2e">{n(r0['charm_flip'] or 0)}</div></div>
+<div class="card"><div class="t">Net GEX 0DTE</div><div class="v">{r0['net']/1e6:+,.0f} M</div><span class="reg" style="background:{c0}22;color:{c0}">{'Positivo · rango' if pos0 else 'Negativo · tendencia'}</span></div>
+</div>
+<table><tr><th>Nivel</th><th>Qué es</th><th>Distancia</th></tr>{filas0}</table>
+<div style="margin-top:12px"><small>Para TradingView (0DTE):</small><br><code>{lin0}</code></div></div>"""
+
     linea = (f"{r['call_wall']:.2f},{r['put_wall']:.2f},{(r['flip'] or 0):.2f},"
              f"{(r['dex_flip'] or 0):.2f},{(r['charm_flip'] or 0):.2f}")
     color = "#2bb673" if positivo else "#f08c2e"
@@ -378,11 +441,12 @@ code{{background:#0f1420;padding:6px 10px;border-radius:6px;font-size:16px;user-
 <div class="card"><div class="t">PCR interés abierto</div><div class="v">{fpcr(r['pcr_oi'])}</div>{tpcr(r['pcr_oi'])}</div>
 <div class="card"><div class="t">Volatilidad (VIX)</div><div class="v">{iv*100:.1f} %</div><small>±{n(r['mov'],0)} pts en la sesión</small></div>
 </div>
+{html0}
 {f'<div class="box" style="border:1px solid #2f3b57"><h2>Sesgo del día (PCR + GEX)</h2><div style="font-size:17px">{combo[0]} <b>{combo[1]}</b>: {combo[2]}</div><small>Es contexto, no una señal de entrada. Compruébalo con el precio.</small></div>' if combo else ''}
 <div class="box"><h2>Lectura rápida</h2><ol>{''.join(f'<li>{l}</li>' for l in lectura)}</ol></div>
-<div class="box"><h2>Escalera de niveles</h2><table>
+<div class="box"><h2>Niveles de fondo (45 días) · escalera</h2><table>
 <tr><th>Nivel</th><th>Qué es</th><th>Fuerza</th><th>Distancia</th><th>Prob. de toque*</th></tr>{html_filas}</table></div>
-<div class="box"><h2>Para TradingView (campo «Niveles»)</h2><code>{linea}</code> <small>&nbsp;mantén pulsado para copiar</small></div>
+<div class="box"><h2>Para TradingView · niveles de fondo (45 días)</h2><code>{linea}</code> <small>&nbsp;mantén pulsado para copiar</small></div>
 <div class="box hist"><h2>Historial (últimos días)</h2><table>
 <tr><th>Fecha</th><th>Hora</th><th>Precio</th><th>Call wall</th><th>Put wall</th><th>Flip</th><th>Net GEX (B)</th><th>Lado</th><th>PCR venc.</th><th>PCR OI</th></tr>{html_hist}</table></div>
 <div class="nota">* Probabilidad aproximada de que el precio toque el nivel en la próxima sesión, calculada con la volatilidad implícita. 📌 = posible pin del cierre.
@@ -425,7 +489,16 @@ def main():
         w.writerow(cab)
         w.writerows(filas)
 
-    generar_panel(r, ahora, os.path.join(base, "index.html"), filas)
+    r0 = None
+    if len(OPS_0) >= 10:
+        try:
+            r0 = calcular(spot, OPS_0)
+        except Exception as e:
+            print("0DTE no disponible:", e)
+    generar_panel(r, ahora, os.path.join(base, "index.html"), filas, r0, FECHA_0)
+    if r0:
+        print(f"0DTE {FECHA_0}: CW {r0['call_wall']} PW {r0['put_wall']} flip {(r0['flip'] or 0):.2f} "
+              f"dex {(r0['dex_flip'] or 0):.2f} net {r0['net']/1e6:+.0f}M")
     print(f"OK {local:%d/%m %H:%M} precio {spot:.2f} CW {r['call_wall']} PW {r['put_wall']} flip {flip:.2f} net {r['net']/1e9:+.2f}B")
 
 
