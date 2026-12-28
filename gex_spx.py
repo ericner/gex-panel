@@ -395,7 +395,7 @@ def generar_panel(r, ahora, ruta, historial, r0=None, fecha0=None):
 <div class="card"><div class="t">Gamma flip 0DTE</div><div class="v" style="color:#b07cf2">{n(r0['flip'] or 0)}</div><small>precio {lado0} del flip</small></div>
 <div class="card"><div class="t">Giro de delta 0DTE</div><div class="v" style="color:#f08c2e">{n(r0['dex_flip'] or 0)}</div></div>
 <div class="card"><div class="t">Giro de charm 0DTE</div><div class="v" style="color:#f08c2e">{n(r0['charm_flip'] or 0)}</div></div>
-<div class="card"><div class="t">Net GEX 0DTE</div><div class="v">{r0['net']/1e6:+,.0f} M</div><span class="reg" style="background:{c0}22;color:{c0}">{'Positivo · rango' if pos0 else 'Negativo · tendencia'}</span></div>
+<div class="card"><div class="t">Net GEX 0DTE</div><div class="v">{(f"{r0['net']/1e9:+.1f} B" if abs(r0['net']) >= 1e9 else f"{r0['net']/1e6:+.0f} M").replace(".", ",")}</div><span class="reg" style="background:{c0}22;color:{c0}">{'Positivo · rango' if pos0 else 'Negativo · tendencia'}</span></div>
 </div>
 <table><tr><th>Nivel</th><th>Qué es</th><th>Distancia</th></tr>{filas0}</table>
 <div style="margin-top:12px"><small>Para TradingView (0DTE):</small><br><code>{lin0}</code></div></div>"""
