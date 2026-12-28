@@ -2,9 +2,18 @@ name: Actualizar panel GEX
 
 on:
   schedule:
-    - cron: "*/15 13-21 * * 1-5"
-    - cron: "30 22 * * 0-4"
-  workflow_dispatch: {}
+    # GitHub retrasa o se salta muchas ejecuciones programadas. Por eso cada
+    # ejecución se queda en marcha y recalcula el panel cada 10 minutos
+    # hasta el cierre de Nueva York (21:15 UTC). Varias horas de arranque
+    # (minutos raros, menos saturados) por si alguna no llega.
+    - cron: "7 13 * * 1-5"
+    - cron: "41 14 * * 1-5"
+    - cron: "23 16 * * 1-5"
+    - cron: "53 17 * * 1-5"
+    - cron: "17 19 * * 1-5"
+    # Una vez por la noche, para tener los niveles del día siguiente
+    - cron: "37 22 * * 0-4"
+  workflow_dispatch: {}   # botón "Run workflow" para lanzarlo a mano
 
 permissions:
   contents: write
@@ -16,17 +25,29 @@ concurrency:
 jobs:
   actualizar:
     runs-on: ubuntu-latest
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
       - run: pip install --quiet yfinance
-      - run: python gex_spx.py
-      - name: Guardar el panel
+      - name: Calcular y guardar (en bucle durante la sesión)
         run: |
           git config user.name "gex-bot"
           git config user.email "gex-bot@users.noreply.github.com"
-          git add docs
-          git commit -m "Panel GEX $(date -u +'%Y-%m-%d %H:%M')" || echo "Sin cambios"
-          git push
+          while true; do
+            python gex_spx.py || echo "Fallo en el cálculo, se reintenta"
+            git add docs
+            if git commit -m "Panel GEX $(date -u +'%Y-%m-%d %H:%M')"; then
+              git pull --rebase -X theirs || true
+              git push || echo "No se pudo subir"
+            fi
+            AHORA=$(date -u +%H%M)
+            DIA=$(date -u +%u)
+            if [ "$DIA" -gt 5 ] || [ "$AHORA" -lt 1300 ] || [ "$AHORA" -ge 2115 ]; then
+              echo "Fuera de sesión: termino"
+              break
+            fi
+            sleep 600
+          done
