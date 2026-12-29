@@ -379,7 +379,16 @@ def generar_panel(r, ahora, ruta, historial, r0=None, fecha0=None, evol=None):
                     f'<td>{n(float(e[4]), 0)}</td><td>{n(float(e[5]))}</td>'
                     f'<td style="color:{col};font-weight:600">{signo} {"rango" if signo == "+" else "tendencia"}</td></tr>')
             prev = signo
-        html_evol = ('<h2 style="margin-top:16px">Evolución de hoy (0DTE)</h2>'
+        partes, prev_k = [], None
+        for e in evol:
+            k = (e[3], e[4], f"{float(e[5]):.1f}")
+            if k != prev_k:
+                partes.append(f"{e[1].replace(':', '')}:{float(e[3]):g},{float(e[4]):g},{float(e[5]):.1f}")
+                prev_k = k
+        lin_hist = f"{evol[0][0]}|" + ";".join(partes)
+        html_evol = ('<div style="margin-top:12px"><small>Línea de historial para el indicador OB+GEX (cada vela usa los niveles de su hora):</small><br>'
+                     f'<code style="font-size:12px;word-break:break-all">{lin_hist}</code></div>'
+                     '<h2 style="margin-top:16px">Evolución de hoy (0DTE)</h2>'
                      '<table><tr><th>Hora</th><th>Precio</th><th>Call wall</th><th>Put wall</th><th>Flip</th><th>GEX</th></tr>'
                      + fil + '</table>')
     if r0:
