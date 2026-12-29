@@ -263,7 +263,7 @@ def prob_toque(spot, K, iv, dias=1):
     return min(1.0, 2 * 0.5 * math.erfc(z / math.sqrt(2)))
 
 
-def generar_panel(r, ahora, ruta, historial, r0=None, fecha0=None):
+def generar_panel(r, ahora, ruta, historial, r0=None, fecha0=None, evol=None):
     """Crea una página HTML con el panel del día y la abre en el navegador."""
     spot, ps, iv = r["spot"], r["por_strike"], r["iv_atm"]
     positivo = r["net"] > 0
@@ -364,6 +364,23 @@ def generar_panel(r, ahora, ruta, historial, r0=None, fecha0=None):
         html_hist += "<tr>" + "".join(f"<td>{c}</td>" for c in h) + "</tr>"
 
     html0 = ""
+    html_evol = ""
+    if evol:
+        fil = ""
+        prev = None
+        for e in evol[::-1][:40]:
+            signo = "+" if float(e[8]) > 0 else "−"
+            col = "#2bb673" if signo == "+" else "#f08c2e"
+            cambio = ""
+            if prev is not None and prev != signo:
+                cambio = ' style="outline:1px solid ' + col + '"'
+            fil += (f'<tr{cambio}><td>{e[1]}</td><td>{n(float(e[2]))}</td><td>{n(float(e[3]), 0)}</td>'
+                    f'<td>{n(float(e[4]), 0)}</td><td>{n(float(e[5]))}</td>'
+                    f'<td style="color:{col};font-weight:600">{signo} {"rango" if signo == "+" else "tendencia"}</td></tr>')
+            prev = signo
+        html_evol = ('<h2 style="margin-top:16px">Evolución de hoy (0DTE)</h2>'
+                     '<table><tr><th>Hora</th><th>Precio</th><th>Call wall</th><th>Put wall</th><th>Flip</th><th>GEX</th></tr>'
+                     + fil + '</table>')
     if r0:
         pos0 = r0["net"] > 0
         c0 = "#2bb673" if pos0 else "#f08c2e"
@@ -399,7 +416,7 @@ def generar_panel(r, ahora, ruta, historial, r0=None, fecha0=None):
 <div class="card"><div class="t">Net GEX 0DTE</div><div class="v">{(f"{r0['net']/1e9:+.1f} B" if abs(r0['net']) >= 1e9 else f"{r0['net']/1e6:+.0f} M").replace(".", ",")}</div><span class="reg" style="background:{c0}22;color:{c0}">{'Positivo · rango' if pos0 else 'Negativo · tendencia'}</span></div>
 </div>
 <table><tr><th>Nivel</th><th>Qué es</th><th>Distancia</th></tr>{filas0}</table>
-<div style="margin-top:12px"><small>Para TradingView (0DTE):</small><br><code>{lin0}</code></div></div>"""
+<div style="margin-top:12px"><small>Para TradingView (0DTE):</small><br><code>{lin0}</code></div>{html_evol}</div>"""
 
     linea = (f"{r['call_wall']:.2f},{r['put_wall']:.2f},{(r['flip'] or 0):.2f},"
              f"{(r['dex_flip'] or 0):.2f},{(r['charm_flip'] or 0):.2f}")
@@ -496,7 +513,27 @@ def main():
             r0 = calcular(spot, OPS_0)
         except Exception as e:
             print("0DTE no disponible:", e)
-    generar_panel(r, ahora, os.path.join(base, "index.html"), filas, r0, FECHA_0)
+    evol = []
+    h0 = os.path.join(base, "historial_0dte.csv")
+    cab0 = ["fecha", "hora", "precio", "call_wall_0dte", "put_wall_0dte", "flip_0dte",
+            "dex_flip_0dte", "charm_flip_0dte", "net_gex_0dte_B", "lado_flip", "pcr_0dte"]
+    filas0 = []
+    if os.path.exists(h0):
+        with open(h0, newline="") as f:
+            filas0 = list(csv.reader(f, delimiter=";"))[1:]
+    en_sesion = local.weekday() < 5 and "15:15" <= local.strftime("%H:%M") <= "22:20"
+    if r0 and en_sesion:
+        filas0.append([hoy, local.strftime("%H:%M"), f"{spot:.2f}", f"{r0['call_wall']:.2f}",
+                       f"{r0['put_wall']:.2f}", f"{(r0['flip'] or 0):.2f}", f"{(r0['dex_flip'] or 0):.2f}",
+                       f"{(r0['charm_flip'] or 0):.2f}", f"{r0['net']/1e9:.2f}",
+                       "encima" if r0["flip"] and spot > r0["flip"] else "debajo",
+                       f"{r['pcr_0dte']:.2f}" if r["pcr_0dte"] is not None else ""])
+        with open(h0, "w", newline="") as f:
+            w = csv.writer(f, delimiter=";")
+            w.writerow(cab0)
+            w.writerows(filas0)
+    evol = [f for f in filas0 if f and f[0] == hoy]
+    generar_panel(r, ahora, os.path.join(base, "index.html"), filas, r0, FECHA_0, evol)
     if r0:
         print(f"0DTE {FECHA_0}: CW {r0['call_wall']} PW {r0['put_wall']} flip {(r0['flip'] or 0):.2f} "
               f"dex {(r0['dex_flip'] or 0):.2f} net {r0['net']/1e6:+.0f}M")
