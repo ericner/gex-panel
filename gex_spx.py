@@ -345,13 +345,14 @@ def generar_panel(r, ahora, ruta, historial, r0=None, fecha0=None):
         else:
             lectura.append("Giros: " + " · ".join(f"{nom} <b>{n(v, 0)}</b>" for nom, v in giros) + ".")
     combo = None
+    pos_dia = (r0["net"] > 0) if r0 else positivo   # el sesgo del día usa el GEX 0DTE
     if r["pcr_0dte"] is not None:
         alcista = r["pcr_0dte"] < 1
-        if alcista and not positivo:
+        if alcista and not pos_dia:
             combo = ("🟢", "Más calls + GEX negativo", "más probable que <b>suba con fuerza</b> hacia el siguiente techo.")
-        elif alcista and positivo:
+        elif alcista and pos_dia:
             combo = ("🟢", "Más calls + GEX positivo", "sesgo alcista, pero con <b>subidas frenadas</b> por los muros (rango).")
-        elif not alcista and not positivo:
+        elif not alcista and not pos_dia:
             combo = ("🔴", "Más puts + GEX negativo", "más probable que <b>baje con fuerza</b> hacia el siguiente piso.")
         else:
             combo = ("🟠", "Más puts + GEX positivo", "sesgo bajista o de protección, pero <b>en rango</b>.")
@@ -442,7 +443,7 @@ code{{background:#0f1420;padding:6px 10px;border-radius:6px;font-size:16px;user-
 <div class="card"><div class="t">Volatilidad (VIX)</div><div class="v">{iv*100:.1f} %</div><small>±{n(r['mov'],0)} pts en la sesión</small></div>
 </div>
 {html0}
-{f'<div class="box" style="border:1px solid #2f3b57"><h2>Sesgo del día (PCR + GEX)</h2><div style="font-size:17px">{combo[0]} <b>{combo[1]}</b>: {combo[2]}</div><small>Es contexto, no una señal de entrada. Compruébalo con el precio.</small></div>' if combo else ''}
+{f'<div class="box" style="border:1px solid #2f3b57"><h2>Sesgo del día (PCR + GEX 0DTE)</h2><div style="font-size:17px">{combo[0]} <b>{combo[1]}</b>: {combo[2]}</div><small>Es contexto, no una señal de entrada. Compruébalo con el precio.</small></div>' if combo else ''}
 <div class="box"><h2>Lectura rápida</h2><ol>{''.join(f'<li>{l}</li>' for l in lectura)}</ol></div>
 <div class="box"><h2>Niveles de fondo (45 días) · escalera</h2><table>
 <tr><th>Nivel</th><th>Qué es</th><th>Fuerza</th><th>Distancia</th><th>Prob. de toque*</th></tr>{html_filas}</table></div>
