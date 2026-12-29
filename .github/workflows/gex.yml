@@ -1,22 +1,20 @@
 name: Actualizar panel GEX
 
+# Cadena continua: cada ejecución dura ~5 h 40 min y, al acabar, lanza la
+# siguiente ella misma (workflow_dispatch). Así no depende de los horarios
+# programados de GitHub, que se saltan a menudo. Los cron quedan de reserva
+# por si la cadena se rompe alguna vez.
 on:
   schedule:
-    # GitHub retrasa o se salta muchas ejecuciones programadas. Por eso cada
-    # ejecución se queda en marcha y recalcula el panel cada 10 minutos
-    # hasta el cierre de Nueva York (21:15 UTC). Varias horas de arranque
-    # (minutos raros, menos saturados) por si alguna no llega.
     - cron: "7 13 * * 1-5"
     - cron: "41 14 * * 1-5"
     - cron: "23 16 * * 1-5"
-    - cron: "53 17 * * 1-5"
-    - cron: "17 19 * * 1-5"
-    # Una vez por la noche, para tener los niveles del día siguiente
     - cron: "37 22 * * 0-4"
   workflow_dispatch: {}   # botón "Run workflow" para lanzarlo a mano
 
 permissions:
   contents: write
+  actions: write
 
 concurrency:
   group: gex
@@ -25,29 +23,39 @@ concurrency:
 jobs:
   actualizar:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
       - run: pip install --quiet yfinance
-      - name: Calcular y guardar (en bucle durante la sesión)
+      - name: Calcular y guardar en bucle
         run: |
           git config user.name "gex-bot"
           git config user.email "gex-bot@users.noreply.github.com"
-          while true; do
+          INICIO=$(date +%s)
+          ULTIMA_NOCHE=""
+          calcular() {
             python gex_spx.py || echo "Fallo en el cálculo, se reintenta"
             git add docs
-            if git commit -m "Panel GEX $(date -u +'%Y-%m-%d %H:%M')"; then
-              git pull --rebase -X theirs || true
-              git push || echo "No se pudo subir"
+            if git commit -q -m "Panel GEX $(date -u +'%Y-%m-%d %H:%M')"; then
+              git pull -q --rebase -X theirs || true
+              git push -q || echo "No se pudo subir"
             fi
-            AHORA=$(date -u +%H%M)
-            DIA=$(date -u +%u)
-            if [ "$DIA" -gt 5 ] || [ "$AHORA" -lt 1300 ] || [ "$AHORA" -ge 2115 ]; then
-              echo "Fuera de sesión: termino"
-              break
+          }
+          while [ $(( $(date +%s) - INICIO )) -lt 20400 ]; do   # 5 h 40 min
+            AHORA=$(date -u +%H%M); DIA=$(date -u +%u); HORA=$(date -u +%H)
+            if [ "$DIA" -le 5 ] && [ "$AHORA" -ge 1415 ] && [ "$AHORA" -lt 2115 ]; then
+              calcular                                  # sesión: cada 10 min
+            elif { [ "$HORA" = "23" ] || [ "$HORA" = "05" ]; } && [ "$ULTIMA_NOCHE" != "$(date -u +%d)$HORA" ]; then
+              calcular                                  # fuera de sesión: 2 veces
+              ULTIMA_NOCHE="$(date -u +%d)$HORA"
             fi
             sleep 600
           done
+      - name: Lanzar la siguiente ejecución
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run gex.yml --ref main -R ${{ github.repository }}
