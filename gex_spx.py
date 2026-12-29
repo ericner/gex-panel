@@ -534,7 +534,10 @@ def main():
     if os.path.exists(h0):
         with open(h0, newline="") as f:
             filas0 = list(csv.reader(f, delimiter=";"))[1:]
-    en_sesion = local.weekday() < 5 and "15:15" <= local.strftime("%H:%M") <= "22:20"
+    # Solo durante la sesión de Nueva York (15:35–22:00 Madrid) y con el vencimiento del mismo día:
+    # a partir de las 22:00 el «0DTE» pasa a ser el de mañana y no debe mezclarse ni avisar.
+    en_sesion = (local.weekday() < 5 and "15:35" <= local.strftime("%H:%M") < "22:00"
+                 and FECHA_0 == hoy)
     if r0 and en_sesion:
         previas = [f for f in filas0 if f and f[0] == hoy]
         linea0 = (f"{r0['call_wall']:.2f},{r0['put_wall']:.2f},{(r0['flip'] or 0):.2f},"
