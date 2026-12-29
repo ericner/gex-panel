@@ -430,7 +430,7 @@ code{{background:#0f1420;padding:6px 10px;border-radius:6px;font-size:16px;user-
 @media (max-width:640px){{.wrap{{padding:14px}}.cards{{grid-template-columns:repeat(2,1fr)}}.card .v{{font-size:19px}}.barra{{width:44px}}small{{display:none}}td,th{{padding:7px 3px;font-size:12px}}td:first-child{{width:auto}}td:nth-child(4),th:nth-child(4){{display:none}}.hist{{display:none}}code{{font-size:13px}}}}
 </style></head><body><div class="wrap">
 <h1>Panel GEX · SPX</h1>
-<div class="sub">Calculado el {ahora.astimezone(MADRID).strftime('%d/%m/%Y a las %H:%M')} · datos de Yahoo Finance (~15 min de retraso) · se actualiza sola cada 15 min durante la sesión</div>
+<div class="sub">Calculado el {ahora.astimezone(MADRID).strftime('%d/%m/%Y a las %H:%M')} · datos de Yahoo Finance (~15 min de retraso) · se actualiza sola cada 10 min durante la sesión (15:15–22:15)</div>
 <div class="cards">
 <div class="card"><div class="t">Precio SPX</div><div class="v">{n(spot)}</div></div>
 <div class="card"><div class="t">Call wall · techo</div><div class="v" style="color:#f0616d">{n(r['call_wall'], 0)}</div></div>
