@@ -40,6 +40,7 @@ RANGO_MUROS = 0.03      # buscar call/put wall a ±3 % del precio
 RATE = 0.04            # tipo de interés aproximado (influye muy poco)
 YEAR = 365.0 * 24 * 3600
 SYM = re.compile(r"^([A-Z]+)(\d{6})([CP])(\d{8})$")
+NTFY_TOPIC = "gex-ericner-q7m4x2"   # canal de avisos en la app ntfy
 NY_OFFSET_HOURS = -5   # ET en invierno; en verano el error de 1 h es irrelevante
 
 
@@ -449,6 +450,9 @@ code{{background:#0f1420;padding:6px 10px;border-radius:6px;font-size:16px;user-
 </style></head><body><div class="wrap">
 <h1>Panel GEX · SPX</h1>
 <div class="sub">Calculado el {ahora.astimezone(MADRID).strftime('%d/%m/%Y a las %H:%M')} · datos de Yahoo Finance (~15 min de retraso) · se actualiza sola cada 10 min durante la sesión (15:15–22:15)</div>
+{html0}
+{f'<div class="box" style="border:1px solid #2f3b57"><h2>Sesgo del día (PCR + GEX 0DTE)</h2><div style="font-size:17px">{combo[0]} <b>{combo[1]}</b>: {combo[2]}</div><small>Es contexto, no una señal de entrada. Compruébalo con el precio.</small></div>' if combo else ''}
+<h2 style="font-size:15px;color:#aeb6c7;margin:26px 0 0">Niveles de fondo (45 días) · contexto de la semana</h2>
 <div class="cards">
 <div class="card"><div class="t">Precio SPX</div><div class="v">{n(spot)}</div></div>
 <div class="card"><div class="t">Call wall · techo</div><div class="v" style="color:#f0616d">{n(r['call_wall'], 0)}</div></div>
@@ -459,9 +463,7 @@ code{{background:#0f1420;padding:6px 10px;border-radius:6px;font-size:16px;user-
 <div class="card"><div class="t">PCR interés abierto</div><div class="v">{fpcr(r['pcr_oi'])}</div>{tpcr(r['pcr_oi'])}</div>
 <div class="card"><div class="t">Volatilidad (VIX)</div><div class="v">{iv*100:.1f} %</div><small>±{n(r['mov'],0)} pts en la sesión</small></div>
 </div>
-{html0}
-{f'<div class="box" style="border:1px solid #2f3b57"><h2>Sesgo del día (PCR + GEX 0DTE)</h2><div style="font-size:17px">{combo[0]} <b>{combo[1]}</b>: {combo[2]}</div><small>Es contexto, no una señal de entrada. Compruébalo con el precio.</small></div>' if combo else ''}
-<div class="box"><h2>Lectura rápida</h2><ol>{''.join(f'<li>{l}</li>' for l in lectura)}</ol></div>
+<div class="box"><h2>Lectura rápida (45 días)</h2><ol>{''.join(f'<li>{l}</li>' for l in lectura)}</ol></div>
 <div class="box"><h2>Niveles de fondo (45 días) · escalera</h2><table>
 <tr><th>Nivel</th><th>Qué es</th><th>Fuerza</th><th>Distancia</th><th>Prob. de toque*</th></tr>{html_filas}</table></div>
 <div class="box"><h2>Para TradingView · niveles de fondo (45 días)</h2><code>{linea}</code> <small>&nbsp;mantén pulsado para copiar</small></div>
@@ -473,6 +475,17 @@ Son estimaciones: los muros son zonas probables, no paredes. Fuerza = tamaño re
     with open(ruta, "w", encoding="utf-8") as f:
         f.write(pagina)
 
+
+
+def avisar(titulo, texto, prioridad="default", tags="chart_with_upwards_trend"):
+    """Envía un aviso al móvil a través de ntfy.sh (gratis, sin cuenta)."""
+    try:
+        req = urllib.request.Request(f"https://ntfy.sh/{NTFY_TOPIC}", data=texto.encode("utf-8"),
+                                     headers={"Title": titulo, "Priority": prioridad, "Tags": tags})
+        urllib.request.urlopen(req, timeout=10)
+        print("Aviso enviado:", titulo)
+    except Exception as e:
+        print("No se pudo enviar el aviso:", e)
 
 
 def fmt(x):
@@ -523,6 +536,31 @@ def main():
             filas0 = list(csv.reader(f, delimiter=";"))[1:]
     en_sesion = local.weekday() < 5 and "15:15" <= local.strftime("%H:%M") <= "22:20"
     if r0 and en_sesion:
+        previas = [f for f in filas0 if f and f[0] == hoy]
+        linea0 = (f"{r0['call_wall']:.2f},{r0['put_wall']:.2f},{(r0['flip'] or 0):.2f},"
+                  f"{(r0['dex_flip'] or 0):.2f},{(r0['charm_flip'] or 0):.2f}")
+        signo = "positivo (rango)" if r0["net"] > 0 else "negativo (tendencia)"
+        cw, pw = r0["call_wall"], r0["put_wall"]
+        if not previas:
+            avisar("GEX 0DTE: niveles de hoy",
+                   f"Call wall {cw:.0f} · Put wall {pw:.0f} · Flip {(r0['flip'] or 0):.1f}\n"
+                   f"GEX {signo}\nCFD (+7): CW {cw+7:.0f} · PW {pw+7:.0f}\n\nLinea TradingView:\n{linea0}")
+        else:
+            u = previas[-1]
+            cambios = []
+            if abs(float(u[3]) - cw) > 0.01:
+                cambios.append(f"Call wall {float(u[3]):.0f} -> {cw:.0f}")
+            if abs(float(u[4]) - pw) > 0.01:
+                cambios.append(f"Put wall {float(u[4]):.0f} -> {pw:.0f}")
+            giro = (float(u[8]) > 0) != (r0["net"] > 0)
+            if giro:
+                cambios.append(f"GEX ahora {signo}")
+            if cambios:
+                avisar("GEX 0DTE: " + ("cambio de signo" if giro else "muro nuevo"),
+                       " · ".join(cambios) + f"\nPrecio SPX {spot:.1f} (CFD ~{spot+7:.0f})"
+                       f"\n\nLinea TradingView:\n{linea0}",
+                       prioridad="high" if giro else "default",
+                       tags="rotating_light" if giro else "bricks")
         filas0.append([hoy, local.strftime("%H:%M"), f"{spot:.2f}", f"{r0['call_wall']:.2f}",
                        f"{r0['put_wall']:.2f}", f"{(r0['flip'] or 0):.2f}", f"{(r0['dex_flip'] or 0):.2f}",
                        f"{(r0['charm_flip'] or 0):.2f}", f"{r0['net']/1e9:.2f}",
