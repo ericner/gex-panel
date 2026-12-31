@@ -264,6 +264,31 @@ def prob_toque(spot, K, iv, dias=1):
     return min(1.0, 2 * 0.5 * math.erfc(z / math.sqrt(2)))
 
 
+def tipo_dia(r, r0, spot, pcr):
+    """Resumen en una línea: rango o tendencia y qué operar. Usa el GEX 0DTE si lo hay."""
+    b = r0 or r
+    cw, pw, fl = b["call_wall"], b["put_wall"], b["flip"]
+    n0 = lambda x: f"{x:,.0f}".replace(",", ".")
+    if b["net"] > 0:
+        icono, titulo = "🟢", "Rango · operar de muro a muro"
+        detalle = (f"Compras en OB del put wall ({n0(pw)} · CFD ~{n0(pw + 7)}), ventas en OB del call wall "
+                   f"({n0(cw)} · CFD ~{n0(cw + 7)}). TP: el muro contrario.")
+    elif fl and spot < fl:
+        icono, titulo = "🔴", "Tendencia bajista · solo ventas"
+        detalle = (f"Precio por debajo del flip ({n0(fl)}). Ventas en OB a favor del movimiento. "
+                   f"TP: siguiente nivel por debajo (put wall {n0(pw)} · CFD ~{n0(pw + 7)}).")
+    else:
+        icono, titulo = "🟢⬆", "Tendencia alcista · solo compras"
+        detalle = (f"Precio por encima del flip ({n0(fl or 0)}). Compras en OB a favor del movimiento. "
+                   f"TP: siguiente nivel por encima (call wall {n0(cw)} · CFD ~{n0(cw + 7)}).")
+    if pcr is not None:
+        if b["net"] <= 0 and ((spot < (fl or spot) and pcr > 1) or (spot >= (fl or spot) and pcr < 1)):
+            detalle += f" El PCR ({pcr:.2f}) lo confirma."
+        elif b["net"] <= 0:
+            detalle += f" Ojo: el PCR ({pcr:.2f}) no lo confirma."
+    return icono, titulo, detalle
+
+
 def generar_panel(r, ahora, ruta, historial, r0=None, fecha0=None, evol=None):
     """Crea una página HTML con el panel del día y la abre en el navegador."""
     spot, ps, iv = r["spot"], r["por_strike"], r["iv_atm"]
@@ -364,6 +389,12 @@ def generar_panel(r, ahora, ruta, historial, r0=None, fecha0=None, evol=None):
     for h in historial[-10:][::-1]:
         html_hist += "<tr>" + "".join(f"<td>{c}</td>" for c in h) + "</tr>"
 
+    ic, tit, det = tipo_dia(r, r0, spot, r["pcr_0dte"])
+    html_tipo = (f'<div class="box" style="border:2px solid #5b8def"><h2>Tipo de día</h2>'
+                 f'<div style="font-size:19px;font-weight:700">{ic} {tit}</div>'
+                 f'<div style="margin-top:6px">{det}</div>'
+                 '<small>Reglas: máx. 3 operaciones al día · 2 pérdidas = se acabó el día · '
+                 'solo OB fuertes (mejor 5 min + 1 min dentro) cerca de un nivel.</small></div>')
     html0 = ""
     html_evol = ""
     if evol:
@@ -459,6 +490,7 @@ code{{background:#0f1420;padding:6px 10px;border-radius:6px;font-size:16px;user-
 </style></head><body><div class="wrap">
 <h1>Panel GEX · SPX</h1>
 <div class="sub">Calculado el {ahora.astimezone(MADRID).strftime('%d/%m/%Y a las %H:%M')} · datos de Yahoo Finance (~15 min de retraso) · se actualiza sola cada 10 min durante la sesión (15:15–22:15)</div>
+{html_tipo}
 {html0}
 {f'<div class="box" style="border:1px solid #2f3b57"><h2>Sesgo del día (PCR + GEX 0DTE)</h2><div style="font-size:17px">{combo[0]} <b>{combo[1]}</b>: {combo[2]}</div><small>Es contexto, no una señal de entrada. Compruébalo con el precio.</small></div>' if combo else ''}
 <h2 style="font-size:15px;color:#aeb6c7;margin:26px 0 0">Niveles de fondo (45 días) · contexto de la semana</h2>
@@ -554,8 +586,9 @@ def main():
         signo = "positivo (rango)" if r0["net"] > 0 else "negativo (tendencia)"
         cw, pw = r0["call_wall"], r0["put_wall"]
         if not previas:
+            ic, tit, det = tipo_dia(r, r0, spot, r["pcr_0dte"])
             avisar("GEX 0DTE: niveles de hoy",
-                   f"Call wall {cw:.0f} · Put wall {pw:.0f} · Flip {(r0['flip'] or 0):.1f}\n"
+                   f"{tit}\nCall wall {cw:.0f} · Put wall {pw:.0f} · Flip {(r0['flip'] or 0):.1f}\n"
                    f"GEX {signo}\nCFD (+7): CW {cw+7:.0f} · PW {pw+7:.0f}\n\nLinea TradingView:\n{linea0}")
         else:
             u = previas[-1]
@@ -568,8 +601,9 @@ def main():
             if giro:
                 cambios.append(f"GEX ahora {signo}")
             if cambios:
+                _, tit2, _ = tipo_dia(r, r0, spot, r["pcr_0dte"])
                 avisar("GEX 0DTE: " + ("cambio de signo" if giro else "muro nuevo"),
-                       " · ".join(cambios) + f"\nPrecio SPX {spot:.1f} (CFD ~{spot+7:.0f})"
+                       (f"{tit2}\n" if giro else "") + " · ".join(cambios) + f"\nPrecio SPX {spot:.1f} (CFD ~{spot+7:.0f})"
                        f"\n\nLinea TradingView:\n{linea0}",
                        prioridad="high" if giro else "default",
                        tags="rotating_light" if giro else "bricks")
